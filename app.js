@@ -225,7 +225,7 @@
       <div class="barra">
         <select id="filtro">${[['todos', 'Todos'], ['pendentes', 'Sem marcação'], ['marcados', 'Marcados']].map(([v, r]) => `<option value="${v}" ${S.filtro === v ? 'selected' : ''}>${r}</option>`).join('')}</select>
         <span class="esp"></span>
-        <button type="button" class="btn" data-massa="aprovado">Aprovar todos sem marcação</button>
+        <button type="button" class="btn ok" data-massa="aprovado">Aprovar todos do lote</button>
       </div>
       ${vis.map(cartao).join('')}`;
   }
@@ -276,7 +276,9 @@
   function telaAgrupamentos() {
     const gs = S.atual.agrupamentos || [];
     if (!gs.length) return '<div class="vazio">Nenhum agrupamento sugerido.</div>';
-    return `<p class="fraco"><strong>Criar</strong>: ao clicar em "Aplicar decisões", o agrupamento é gravado na Shopify (se nenhum produto já estiver em outro agrupamento e o seletor existir no tema; se houver conflito, aparece no resumo e no histórico). <strong>Ignorar</strong>: descarta a sugestão, nada é gravado. Nos dois casos a sugestão some da lista depois de aplicar.</p>` +
+    return `<p class="fraco"><strong>Criar</strong>: ao clicar em "Aplicar decisões", o agrupamento é gravado na Shopify (se nenhum produto já estiver em outro agrupamento e o seletor existir no tema; se houver conflito, aparece no resumo e no histórico). <strong>Ignorar</strong>: descarta a sugestão, nada é gravado. Nos dois casos a sugestão some da lista depois de aplicar.</p>
+      <div class="barra"><span>${gs.filter(g => (S.dados.agr[g.id] || {}).status === 'criar').length} para criar · ${gs.filter(g => (S.dados.agr[g.id] || {}).status === 'ignorar').length} ignorados · ${gs.filter(g => !S.dados.agr[g.id]).length} sem marcação</span><span class="esp"></span>
+      <button type="button" class="btn ok" data-massa-agr="criar">Aprovar todos (criar)</button></div>` +
       gs.map(g => { const d = S.dados.agr[g.id] || {};
         return `<article class="card ${d.status ? 'marcado' : ''}" data-agr="${esc(g.id)}" data-origem="${esc(g.origem_pid)}">
           <div class="card-h"><h3>${esc(g.identificador)}</h3><span class="esp"></span><span class="chip">${esc(g.seletor || 'versões')}</span>${g.metaobjeto_existente ? '<span class="chip">incluir no existente</span>' : ''}</div>
@@ -405,9 +407,20 @@
       marcarMudanca('dec', pid); render(); return;
     }
     if (t.dataset.massa) {
-      const alvo = (S.atual.produtos || []).filter(p => !S.dados.dec[p.pid]);
-      if (!alvo.length || !confirm(`Aprovar ${alvo.length} produtos sem marcação?`)) return;
-      alvo.forEach(p => { S.dados.dec[p.pid] = { status: 'aprovado', nota: '', imgs: {}, por: login, em: new Date().toISOString() }; marcarMudanca('dec', p.pid); });
+      // todos do lote, menos os marcados como Ajustar ou Rejeitar; mantém fotos e notas já marcadas
+      const alvo = (S.atual.produtos || []).filter(p => { const d = S.dados.dec[p.pid]; return !d || !['ajustar', 'rejeitado', 'aprovado'].includes(d.status); });
+      const fora = (S.atual.produtos || []).filter(p => ['ajustar', 'rejeitado'].includes((S.dados.dec[p.pid] || {}).status)).length;
+      if (!alvo.length) { aviso('Todos os produtos já estão marcados.', ''); return; }
+      if (!confirm(`Aprovar ${alvo.length} produtos?${fora ? ` (${fora} marcados como Ajustar ou Rejeitar ficam como estão)` : ''}`)) return;
+      alvo.forEach(p => { const d = S.dados.dec[p.pid] || { nota: '', imgs: {} };
+        S.dados.dec[p.pid] = { ...d, status: 'aprovado', por: login, em: new Date().toISOString() }; marcarMudanca('dec', p.pid); });
+      render(); return;
+    }
+    if (t.dataset.massaAgr) {
+      const alvo = (S.atual.agrupamentos || []).filter(g => !S.dados.agr[g.id]);
+      if (!alvo.length) { aviso('Todos os agrupamentos já estão marcados.', ''); return; }
+      if (!confirm(`Marcar ${alvo.length} agrupamentos para criar? (os marcados como Ignorar ficam como estão)`)) return;
+      alvo.forEach(g => { S.dados.agr[g.id] = { status: 'criar', origem_pid: g.origem_pid, por: login, em: new Date().toISOString() }; marcarMudanca('agr', g.id); });
       render(); return;
     }
     const ag = t.closest('[data-agr]');
