@@ -1,0 +1,360 @@
+'use strict';
+// Central de revisão Coprobel — página pública SEM dados.
+// Tudo vem do repositório privado coprobel-dev/revisao-coprobel-dados pela API do GitHub,
+// com o token de quem está usando. Sem token válido, nada carrega.
+(() => {
+  if (window.top !== window.self) { document.body.textContent = ''; return; } // não roda dentro de iframe
+
+  const DONO = 'coprobel-dev', REPO = 'revisao-coprobel-dados', API = 'https://api.github.com';
+  const LOJA_ADMIN = 'https://admin.shopify.com/store/totvsvarejosupermercados-coprobel-dc/products/';
+  const ARQ = { dec: 'produtos/decisoes.json', agr: 'produtos/agrupamentos.json', ava: 'produtos/avaliacoes.json' };
+  const $ = (s, el = document) => el.querySelector(s);
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const urlSegura = u => /^https:\/\/cdn\.shopify\.com\//.test(u || '') ? u : '';
+  const imgSegura = u => (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(u || '') ? u : urlSegura(u));
+
+  let token = '', login = '';
+  const S = { aba: 'produtos', filtro: 'todos', atual: null, resultado: null, acum: 0, prontas: [],
+              dados: { dec: {}, agr: {}, ava: {} }, mudou: { dec: new Set(), agr: new Set(), ava: new Set() },
+              hist: [], histArq: [], histSel: '', busca: '' };
+
+  // ---------------- GitHub API ----------------
+  async function gh(caminho, op = {}) {
+    const r = await fetch(API + caminho, { ...op, headers: { Authorization: 'Bearer ' + token,
+      'X-GitHub-Api-Version': '2022-11-28', Accept: op.accept || 'application/vnd.github+json',
+      ...(op.body ? { 'Content-Type': 'application/json' } : {}) }, cache: 'no-store', referrerPolicy: 'no-referrer' });
+    if (r.status === 401) { sair('Sessão expirada ou token inválido. Entre de novo.'); throw new Error('401'); }
+    return r;
+  }
+  const repo = p => `/repos/${DONO}/${REPO}/${p}`;
+  async function lerTexto(caminho) {
+    const r = await gh(repo('contents/' + caminho), { accept: 'application/vnd.github.raw+json' });
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error('Falha ao ler ' + caminho + ' (' + r.status + ')');
+    return r.text();
+  }
+  const b64dec = s => new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\n/g, '')), c => c.charCodeAt(0)));
+  const b64enc = s => { const b = new TextEncoder().encode(s); let t = ''; b.forEach(x => t += String.fromCharCode(x)); return btoa(t); };
+  async function lerJsonSha(caminho) {
+    const r = await gh(repo('contents/' + caminho));
+    if (r.status === 404) return { dado: {}, sha: null };
+    if (!r.ok) throw new Error('Falha ao ler ' + caminho);
+    const j = await r.json();
+    return { dado: JSON.parse(b64dec(j.content) || '{}'), sha: j.sha };
+  }
+
+  // ---------------- login ----------------
+  function guardado() { return sessionStorage.getItem('rv_token') || localStorage.getItem('rv_token') || ''; }
+  function sair(msg) {
+    sessionStorage.removeItem('rv_token'); localStorage.removeItem('rv_token'); token = '';
+    $('#tela-app').hidden = true; $('#tela-login').hidden = false; $('#token').value = '';
+    $('#erro-login').textContent = msg || '';
+  }
+  async function entrar(t, lembrar) {
+    token = t.trim();
+    if (!/^(github_pat_|ghp_)[A-Za-z0-9_]{20,}$/.test(token)) { sair('Token em formato inválido.'); return; }
+    let r;
+    try { r = await gh(`/repos/${DONO}/${REPO}`); } catch { return; }
+    if (!r.ok) { sair('Este token não abre o repositório de revisão.'); return; }
+    const j = await r.json();
+    if (!j.private || !(j.permissions && j.permissions.push)) { sair('Este token não tem permissão de gravação no repositório de revisão.'); return; }
+    (lembrar ? localStorage : sessionStorage).setItem('rv_token', token);
+    try { const u = await (await gh('/user')).json(); login = u.login || ''; } catch { login = ''; }
+    $('#usuario').textContent = login ? 'Entrou como ' + login : '';
+    $('#tela-login').hidden = true; $('#tela-app').hidden = false;
+    await carregar();
+  }
+
+  // ---------------- dados ----------------
+  async function carregar() {
+    $('#conteudo').innerHTML = '<p class="fraco">Carregando…</p>';
+    const [atual, dec, agr, ava, res, acum] = await Promise.all([
+      lerTexto('produtos/atual.json'), lerJsonSha(ARQ.dec), lerJsonSha(ARQ.agr), lerJsonSha(ARQ.ava),
+      lerTexto('produtos/resultado.json'), lerTexto('avaliacoes/acumuladas.json')]);
+    S.atual = atual ? JSON.parse(atual) : { produtos: [], agrupamentos: [] };
+    S.dados = { dec: dec.dado, agr: agr.dado, ava: ava.dado };
+    S.resultado = res ? JSON.parse(res) : null;
+    S.acum = acum ? JSON.parse(acum).length : 0;
+    try {
+      const r = await gh(repo('contents/avaliacoes/prontas'));
+      S.prontas = r.ok ? (await r.json()).filter(f => f.name.endsWith('.csv')).map(f => f.path).sort().reverse() : [];
+    } catch { S.prontas = []; }
+    render();
+    acompanharExecucao(false);
+  }
+
+  let timer = null;
+  function marcarMudanca(tipo, chave) {
+    S.mudou[tipo].add(chave);
+    $('#salvo').textContent = 'Salvando…';
+    clearTimeout(timer); timer = setTimeout(salvarTudo, 1200);
+  }
+  async function salvarTudo() {
+    try {
+      for (const tipo of ['dec', 'agr', 'ava']) {
+        if (!S.mudou[tipo].size) continue;
+        const chaves = [...S.mudou[tipo]]; S.mudou[tipo].clear();
+        for (let i = 0; i < 4; i++) {
+          const { dado, sha } = await lerJsonSha(ARQ[tipo]); // junta com o que estiver lá
+          for (const k of chaves) { if (S.dados[tipo][k]) dado[k] = S.dados[tipo][k]; else delete dado[k]; }
+          const r = await gh(repo('contents/' + ARQ[tipo]), { method: 'PUT', body: JSON.stringify({
+            message: `Revisão: ${chaves.length} marcação(ões) (${login || 'usuário'})`,
+            content: b64enc(JSON.stringify(dado, null, 1) + '\n'), ...(sha ? { sha } : {}) }) });
+          if (r.ok) { S.dados[tipo] = dado; break; }
+          if (![409, 422].includes(r.status) || i === 3) throw new Error('Não salvou (' + r.status + ')');
+        }
+      }
+      $('#salvo').textContent = 'Salvo';
+    } catch (e) { $('#salvo').textContent = 'Erro ao salvar: ' + e.message; }
+  }
+
+  // ---------------- aplicar ----------------
+  async function aplicar() {
+    const n = Object.keys(S.dados.dec).length + Object.keys(S.dados.agr).length + Object.keys(S.dados.ava).length;
+    if (!n) { aviso('Nenhuma decisão marcada para aplicar.', ''); return; }
+    if (!confirm(`Aplicar ${n} decisão(ões) na Shopify agora?`)) return;
+    clearTimeout(timer); await salvarTudo();
+    const r = await gh(repo('actions/workflows/aplicar.yml/dispatches'), { method: 'POST', body: JSON.stringify({ ref: 'main' }) });
+    if (r.status !== 204) { aviso('Não consegui iniciar a aplicação (' + r.status + ').', 'bad'); return; }
+    aviso('Aplicação iniciada. Acompanhando…', '');
+    setTimeout(() => acompanharExecucao(true), 6000);
+  }
+  async function acompanharExecucao(insistir) {
+    let r;
+    try { r = await gh(repo('actions/workflows/aplicar.yml/runs?per_page=1')); } catch { return; }
+    if (!r.ok) return;
+    const run = ((await r.json()).workflow_runs || [])[0];
+    if (!run) return;
+    const quando = new Date(run.updated_at).toLocaleString('pt-BR');
+    if (run.status !== 'completed') {
+      aviso(`Aplicando decisões… (iniciado ${new Date(run.created_at).toLocaleTimeString('pt-BR')})`, '');
+      $('#btn-aplicar').disabled = true;
+      setTimeout(() => acompanharExecucao(true), 8000); return;
+    }
+    $('#btn-aplicar').disabled = false;
+    if (insistir) {
+      aviso(run.conclusion === 'success' ? `Decisões aplicadas (${quando}).` : `A última aplicação falhou (${quando}). Veja o Histórico.`,
+        run.conclusion === 'success' ? 'ok' : 'bad');
+      await carregar();
+    }
+  }
+  function aviso(txt, tipo) { const a = $('#aviso-execucao'); a.hidden = !txt; a.className = 'aviso ' + (tipo || ''); a.textContent = txt; }
+
+  // ---------------- HTML seguro da descrição ----------------
+  const PERMITIDAS = new Set(['P', 'BR', 'UL', 'OL', 'LI', 'STRONG', 'B', 'EM', 'I', 'H2', 'H3', 'H4', 'H5']);
+  function descricaoSegura(html) {
+    const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    const saida = document.createElement('div');
+    const copiar = (de, para) => de.childNodes.forEach(n => {
+      if (n.nodeType === 3) para.appendChild(document.createTextNode(n.textContent));
+      else if (n.nodeType === 1) {
+        if (PERMITIDAS.has(n.tagName)) { const e = document.createElement(n.tagName); copiar(n, e); para.appendChild(e); }
+        else if (!['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'TEMPLATE'].includes(n.tagName)) copiar(n, para);
+      }
+    });
+    copiar(doc.body, saida);
+    return saida.innerHTML;
+  }
+
+  // ---------------- telas ----------------
+  function render() {
+    document.querySelectorAll('.aba').forEach(b => b.setAttribute('aria-selected', String(b.dataset.aba === S.aba)));
+    const c = $('#conteudo');
+    if (S.aba === 'produtos') c.innerHTML = telaProdutos();
+    else if (S.aba === 'agrupamentos') c.innerHTML = telaAgrupamentos();
+    else if (S.aba === 'avaliacoes') c.innerHTML = telaAvaliacoes();
+    else if (S.aba === 'historico') { c.innerHTML = '<p class="fraco">Carregando histórico…</p>'; carregarHistorico(); }
+    else c.innerHTML = '<div class="vazio">Aprovação dos posts do blog: em breve nesta aba.</div>';
+  }
+
+  function resumoUltima() {
+    const r = S.resultado; if (!r) return '';
+    const err = (r.itens || []).filter(i => i.erro);
+    return `<div class="aviso ${err.length ? 'bad' : 'ok'}">Última aplicação: ${esc(new Date(r.quando).toLocaleString('pt-BR'))} por ${esc(r.por)} — ${(r.itens || []).length} itens${err.length ? `, ${err.length} com problema: ` + err.map(i => esc((i.titulo || i.identificador || i.pid || i.id) + ': ' + i.erro)).join(' · ') : ''}.</div>`;
+  }
+
+  function telaProdutos() {
+    const ps = S.atual.produtos || [];
+    if (!ps.length) return resumoUltima() + '<div class="vazio">Nenhum produto esperando revisão.</div>';
+    const dec = S.dados.dec;
+    const cont = { aprovado: 0, ajustar: 0, rejeitado: 0 };
+    ps.forEach(p => { const d = dec[p.pid]; if (d && cont[d.status] !== undefined) cont[d.status]++; });
+    const vis = ps.filter(p => S.filtro === 'todos' || (S.filtro === 'pendentes' ? !dec[p.pid] : !!dec[p.pid]));
+    return `${resumoUltima()}
+      <div class="resumo"><span class="chip">${ps.length} produtos</span><span class="chip aprovado">${cont.aprovado} aprovados</span>
+      <span class="chip ajustar">${cont.ajustar} ajustar</span><span class="chip rejeitado">${cont.rejeitado} rejeitados</span>
+      <span class="chip">${ps.length - cont.aprovado - cont.ajustar - cont.rejeitado} sem marcação</span>
+      <span class="fraco">Lista atualizada em ${esc(new Date(S.atual.gerado_em).toLocaleString('pt-BR'))}</span></div>
+      <div class="barra">
+        <select id="filtro">${[['todos', 'Todos'], ['pendentes', 'Sem marcação'], ['marcados', 'Marcados']].map(([v, r]) => `<option value="${v}" ${S.filtro === v ? 'selected' : ''}>${r}</option>`).join('')}</select>
+        <span class="esp"></span>
+        <button type="button" class="btn" data-massa="aprovado">Aprovar todos sem marcação</button>
+      </div>
+      ${vis.map(cartao).join('')}`;
+  }
+
+  function cartao(p) {
+    const d = S.dados.dec[p.pid] || {}, imgs = d.imgs || {};
+    const capaEscolhida = Object.keys(imgs).find(k => imgs[k] === 'capa');
+    const fotos = p.fotos.map((f, i) => {
+      const est = imgs[f.media_id];
+      const ehCapa = capaEscolhida ? capaEscolhida === f.media_id : (i === 0 && est !== 'remover');
+      return `<figure class="${ehCapa ? 'capa' : ''} ${est === 'remover' ? 'remover' : ''}">
+        <div class="ph" data-zoom="${esc(urlSegura(f.url))}" data-legenda="${esc(f.papel + ' · ' + f.dim + (f.fonte ? ' · ' + f.fonte : ''))}">
+          <img loading="lazy" src="${esc(imgSegura(f.thumb) || urlSegura(f.url))}" alt="${esc(f.alt)}"></div>
+        <figcaption><strong>${esc(f.papel)}</strong><span class="fraco">${esc(f.dim)}${f.fonte ? ' · ' + esc(f.fonte) : ''}</span>
+          <span class="acoes"><button type="button" class="btn peq" data-img="capa" data-media="${esc(f.media_id)}" aria-pressed="${est === 'capa'}">Tornar capa</button>
+          <button type="button" class="btn peq" data-img="remover" data-media="${esc(f.media_id)}" aria-pressed="${est === 'remover'}">Remover</button></span>
+        </figcaption></figure>`;
+    }).join('');
+    const a = p.antes || null;
+    const linha = (rot, v, antes) => `<tr><th>${esc(rot)}</th><td>${antes !== undefined && antes !== null && antes !== v ? `<div class="antes">${esc(antes)}</div>` : ''}${esc(v) || '<span class="fraco">—</span>'}</td></tr>`;
+    return `<article class="card ${d.status ? 'marcado' : ''}" data-pid="${esc(p.pid)}">
+      <div class="card-h"><h3>${esc(p.titulo)}</h3><span class="esp"></span>${d.status ? `<span class="chip ${esc(d.status)}">${esc(d.status)}</span>` : ''}</div>
+      <div class="card-b">
+        <div class="fraco">SKU ${esc(p.sku || '—')} · EAN ${esc(p.ean || '—')}${p.rodada ? ' · rodada ' + esc(p.rodada) : ''} ·
+          <a href="${esc(LOJA_ADMIN + p.pid)}" target="_blank" rel="noopener noreferrer">abrir na Shopify</a></div>
+        <div><div class="fraco">${p.fotos.length} fotos${p.fotos.length < 3 ? ' — menos de 3' : ''}</div><div class="gal">${fotos || '<span class="erro">sem foto</span>'}</div></div>
+        ${p.obs ? `<div class="obs"><strong>Observações do agente:</strong> ${esc(p.obs)}</div>` : ''}
+        <details><summary>Dados gravados${a ? ' (riscado = como era antes)' : ''}</summary>
+          <table class="dados">
+            ${linha('Título', p.titulo, a && a.titulo)}${linha('Tipo', p.tipo)}${linha('Fornecedor', p.fornecedor)}
+            ${linha('Categoria Shopify', p.categoria, a && a.categoria)}${linha('Marca (tema)', p.marca)}${linha('Linha', p.linha)}
+            ${linha('Título SEO', p.seo_t, a && a.seo_t)}${linha('Meta descrição', p.seo_d, a && a.seo_d)}${linha('Descrição curta', p.curta)}
+            <tr><th>Tags</th><td><div class="tags">${(p.tags || []).map(t => `<span>${esc(t)}</span>`).join('')}</div></td></tr>
+            ${p.ficha.length ? `<tr><th>Ficha técnica</th><td>${p.ficha.map(([k, v]) => `${esc(k)}${v ? ': ' + esc(v) : ''}`).join('<br>')}</td></tr>` : ''}
+            ${p.atributos.length ? `<tr><th>Atributos</th><td>${p.atributos.map(esc).join('<br>')}</td></tr>` : ''}
+            ${p.adorar && p.adorar.length ? `<tr><th>Por que vai adorar</th><td>${p.adorar.map(esc).join('<br>')}</td></tr>` : ''}
+            <tr><th>Descrição</th><td><div class="desc">${descricaoSegura(p.desc_html)}</div></td></tr>
+          </table></details>
+        <div class="decidir">
+          <button type="button" class="btn ok" data-st="aprovado" aria-pressed="${d.status === 'aprovado'}">Aprovar</button>
+          <button type="button" class="btn aj" data-st="ajustar" aria-pressed="${d.status === 'ajustar'}">Ajustar</button>
+          <button type="button" class="btn bad" data-st="rejeitado" aria-pressed="${d.status === 'rejeitado'}">Rejeitar</button>
+          <textarea data-nota placeholder="O que ajustar (o agente noturno lê). Em Aprovar, links de foto aqui são enviados para o produto." maxlength="4000">${esc(d.nota || '')}</textarea>
+        </div>
+      </div></article>`;
+  }
+
+  function telaAgrupamentos() {
+    const gs = S.atual.agrupamentos || [];
+    if (!gs.length) return '<div class="vazio">Nenhum agrupamento sugerido.</div>';
+    return `<p class="fraco">Criar = gravo o agrupamento ao aplicar, desde que nenhum produto já esteja em outro e o seletor exista no tema. Se houver conflito, aparece no resumo e no histórico.</p>` +
+      gs.map(g => { const d = S.dados.agr[g.id] || {};
+        return `<article class="card ${d.status ? 'marcado' : ''}" data-agr="${esc(g.id)}" data-origem="${esc(g.origem_pid)}">
+          <div class="card-h"><h3>${esc(g.identificador)}</h3><span class="esp"></span><span class="chip">${esc(g.seletor || 'versões')}</span>${g.metaobjeto_existente ? '<span class="chip">incluir no existente</span>' : ''}</div>
+          <div class="card-b"><table class="dados">${(g.produtos || []).map(x => `<tr><th>${esc(x.variacao)}</th><td>${esc(x.titulo)} <span class="fraco">${esc(x.situacao || '')}</span></td></tr>`).join('')}</table>
+          <div class="decidir"><button type="button" class="btn ok" data-ag="criar" aria-pressed="${d.status === 'criar'}">Criar</button>
+          <button type="button" class="btn bad" data-ag="ignorar" aria-pressed="${d.status === 'ignorar'}">Ignorar</button></div></div></article>`; }).join('');
+  }
+
+  function avalDe(p) { return S.dados.ava[p.pid] || { status: null, itens: p.avaliacoes.map(a => ({ ...a, excluir: false })) }; }
+  function telaAvaliacoes() {
+    const ps = (S.atual.produtos || []).filter(p => p.avaliacoes && p.avaliacoes.length);
+    const topo = `<div class="barra"><span>Acumuladas para o Judge.me: <strong>${S.acum}</strong> de 50</span><span class="esp"></span>
+      ${S.prontas.map(f => `<button type="button" class="btn" data-baixar="${esc(f)}">Baixar ${esc(f.split('/').pop())}</button>`).join('')}</div>`;
+    if (!ps.length) return topo + '<div class="vazio">Nenhuma avaliação coletada nas rodadas pendentes.</div>';
+    return topo + ps.map(p => { const d = avalDe(p);
+      return `<article class="card ${d.status ? 'marcado' : ''}" data-aval="${esc(p.pid)}"><div class="card-h"><h3>${esc(p.titulo)}</h3><span class="esp"></span>${d.status ? `<span class="chip">${esc(d.status)}</span>` : ''}</div>
+        <div class="card-b"><table class="dados aval">${d.itens.map((a, i) => `<tr class="${a.excluir ? 'excluido' : ''}">
+          <td><input type="text" data-af="nome" data-i="${i}" value="${esc(a.nome)}" maxlength="80"></td>
+          <td><select data-af="nota" data-i="${i}">${[5, 4, 3, 2, 1].map(n => `<option ${+a.nota === n ? 'selected' : ''}>${n}</option>`).join('')}</select></td>
+          <td><textarea data-af="texto" data-i="${i}" maxlength="5000">${esc(a.texto)}</textarea><div class="fraco">${esc(a.data || '')} · ${esc(a.fonte || '')}</div></td>
+          <td><label class="chk"><input type="checkbox" data-af="excluir" data-i="${i}" ${a.excluir ? 'checked' : ''}> Excluir</label></td></tr>`).join('')}</table>
+        <div class="decidir"><button type="button" class="btn ok" data-av="aprovado" aria-pressed="${d.status === 'aprovado'}">Aprovar avaliações</button>
+        <button type="button" class="btn bad" data-av="rejeitado" aria-pressed="${d.status === 'rejeitado'}">Rejeitar todas</button></div></div></article>`; }).join('');
+  }
+
+  async function carregarHistorico() {
+    try {
+      if (!S.histArq.length) {
+        const r = await gh(repo('contents/historico'));
+        S.histArq = r.ok ? (await r.json()).filter(f => f.name.endsWith('.jsonl')).map(f => f.path).sort().reverse() : [];
+        S.histSel = S.histArq[0] || '';
+      }
+      const txt = S.histSel ? await lerTexto(S.histSel) : '';
+      S.hist = (txt || '').split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean).reverse();
+    } catch (e) { S.hist = []; }
+    if (S.aba !== 'historico') return;
+    const b = S.busca.toLowerCase();
+    const linhas = S.hist.filter(h => !b || JSON.stringify(h).toLowerCase().includes(b));
+    $('#conteudo').innerHTML = `<div class="barra"><select id="hist-arq">${S.histArq.map(f => `<option ${f === S.histSel ? 'selected' : ''} value="${esc(f)}">${esc(f.split('/').pop().replace('.jsonl', ''))}</option>`).join('')}</select>
+      <input type="text" id="hist-busca" placeholder="Filtrar (produto, status, pessoa…)" value="${esc(S.busca)}"></div>
+      ${linhas.length ? `<table class="lista-hist"><thead><tr><th>Quando</th><th>Quem</th><th>Área</th><th>Item</th><th>Decisão</th><th>O que foi feito</th></tr></thead><tbody>
+      ${linhas.map(h => `<tr><td>${esc(new Date(h.quando).toLocaleString('pt-BR'))}</td><td>${esc(h.por)}</td><td>${esc(h.modulo)}</td>
+        <td>${esc(h.titulo || h.identificador || h.pid || h.id)}${h.nota ? `<div class="fraco">${esc(h.nota)}</div>` : ''}</td><td>${esc(h.status)}</td>
+        <td>${(h.operacoes || []).map(esc).join('<br>')}${h.erro ? `<div class="erro">${esc(h.erro)}</div>` : ''}</td></tr>`).join('')}</tbody></table>` : '<div class="vazio">Nada registrado ainda.</div>'}`;
+  }
+
+  // ---------------- eventos ----------------
+  document.addEventListener('click', async e => {
+    const t = e.target.closest('button, [data-zoom]'); if (!t) return;
+    if (t.matches('.aba')) { S.aba = t.dataset.aba; render(); return; }
+    if (t.id === 'btn-sair') { sair(''); return; }
+    if (t.id === 'btn-aplicar') { aplicar(); return; }
+    if (t.matches('[data-fechar]')) { $('#zoom').close(); return; }
+    if (t.dataset.zoom !== undefined && !t.matches('button')) {
+      if (!t.dataset.zoom) return; const z = $('#zoom'); $('img', z).src = t.dataset.zoom; $('p', z).textContent = t.dataset.legenda || ''; z.showModal(); return; }
+    const card = t.closest('[data-pid]');
+    if (card && (t.dataset.st || t.dataset.img)) {
+      const pid = card.dataset.pid; const d = S.dados.dec[pid] ? { ...S.dados.dec[pid], imgs: { ...(S.dados.dec[pid].imgs || {}) } } : { status: null, nota: '', imgs: {} };
+      if (t.dataset.st) d.status = d.status === t.dataset.st ? null : t.dataset.st;
+      else {
+        const m = t.dataset.media, a = t.dataset.img;
+        if (a === 'capa') Object.keys(d.imgs).forEach(k => { if (d.imgs[k] === 'capa') delete d.imgs[k]; });
+        if (d.imgs[m] === a) delete d.imgs[m]; else d.imgs[m] = a;
+      }
+      d.por = login; d.em = new Date().toISOString();
+      if (!d.status && !Object.keys(d.imgs).length && !d.nota) delete S.dados.dec[pid]; else S.dados.dec[pid] = d;
+      marcarMudanca('dec', pid); render(); return;
+    }
+    if (t.dataset.massa) {
+      const alvo = (S.atual.produtos || []).filter(p => !S.dados.dec[p.pid]);
+      if (!alvo.length || !confirm(`Aprovar ${alvo.length} produtos sem marcação?`)) return;
+      alvo.forEach(p => { S.dados.dec[p.pid] = { status: 'aprovado', nota: '', imgs: {}, por: login, em: new Date().toISOString() }; marcarMudanca('dec', p.pid); });
+      render(); return;
+    }
+    const ag = t.closest('[data-agr]');
+    if (ag && t.dataset.ag) {
+      const id = ag.dataset.agr, atual = S.dados.agr[id];
+      if (atual && atual.status === t.dataset.ag) delete S.dados.agr[id];
+      else S.dados.agr[id] = { status: t.dataset.ag, origem_pid: ag.dataset.origem, por: login, em: new Date().toISOString() };
+      marcarMudanca('agr', id); render(); return;
+    }
+    const av = t.closest('[data-aval]');
+    if (av && t.dataset.av) {
+      const pid = av.dataset.aval, p = S.atual.produtos.find(x => x.pid === pid), d = avalDe(p);
+      d.status = d.status === t.dataset.av ? null : t.dataset.av; d.por = login; d.em = new Date().toISOString();
+      S.dados.ava[pid] = d; marcarMudanca('ava', pid); render(); return;
+    }
+    if (t.dataset.baixar) {
+      const txt = await lerTexto(t.dataset.baixar); if (txt == null) return;
+      const url = URL.createObjectURL(new Blob([txt], { type: 'text/csv;charset=utf-8' }));
+      const a = document.createElement('a'); a.href = url; a.download = t.dataset.baixar.split('/').pop(); a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }
+  });
+  document.addEventListener('input', e => {
+    const t = e.target;
+    if (t.matches('[data-nota]')) {
+      const pid = t.closest('[data-pid]').dataset.pid;
+      const d = { status: null, imgs: {}, ...(S.dados.dec[pid] || {}) }; d.nota = t.value; d.por = login; d.em = new Date().toISOString();
+      S.dados.dec[pid] = d; marcarMudanca('dec', pid);
+    } else if (t.matches('[data-af]')) {
+      const pid = t.closest('[data-aval]').dataset.aval, p = S.atual.produtos.find(x => x.pid === pid);
+      const d = avalDe(p); const it = d.itens.map(x => ({ ...x })); const i = +t.dataset.i, f = t.dataset.af;
+      it[i][f] = f === 'excluir' ? t.checked : (f === 'nota' ? +t.value : t.value);
+      d.itens = it; S.dados.ava[pid] = d; marcarMudanca('ava', pid);
+      if (f === 'excluir') render();
+    } else if (t.id === 'hist-busca') { S.busca = t.value; clearTimeout(t._t); t._t = setTimeout(carregarHistorico, 300); }
+  });
+  document.addEventListener('change', e => {
+    if (e.target.id === 'filtro') { S.filtro = e.target.value; render(); }
+    if (e.target.id === 'hist-arq') { S.histSel = e.target.value; carregarHistorico(); }
+  });
+  window.addEventListener('beforeunload', e => { if (['dec', 'agr', 'ava'].some(k => S.mudou[k].size)) { e.preventDefault(); } });
+
+  $('#form-login').addEventListener('submit', e => { e.preventDefault(); entrar($('#token').value, $('#lembrar').checked); });
+  const t = guardado();
+  if (t) entrar(t, !!localStorage.getItem('rv_token')); else sair('');
+})();

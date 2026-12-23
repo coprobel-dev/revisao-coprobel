@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://cdn.shopify.com; connect-src https://api.github.com; base-uri 'none'; form-action 'none'; object-src 'none'; manifest-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>Revisão Coprobel</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<div id="app">
+  <section id="tela-login" class="login" hidden>
+    <h1>Revisão Coprobel</h1>
+    <p>Acesso só para quem tem permissão no repositório privado de revisão.</p>
+    <form id="form-login" autocomplete="off">
+      <label for="token">Token do GitHub (fine-grained)</label>
+      <input id="token" type="password" spellcheck="false" autocomplete="off" required>
+      <label class="chk"><input id="lembrar" type="checkbox"> Lembrar neste computador</label>
+      <button type="submit" class="btn primario">Entrar</button>
+      <p id="erro-login" class="erro" role="alert"></p>
+    </form>
+    <p class="fraco">O token fica só neste navegador. Esta página não guarda dados de produto: tudo vem do repositório privado depois do login.</p>
+  </section>
+
+  <section id="tela-app" hidden>
+    <header class="topo">
+      <div>
+        <div class="fraco">Coprobel · central de revisão</div>
+        <h1>Revisão</h1>
+      </div>
+      <div class="topo-dir">
+        <span id="usuario" class="fraco"></span>
+        <span id="salvo" class="fraco" role="status"></span>
+        <button id="btn-aplicar" class="btn primario" type="button">Aplicar decisões</button>
+        <button id="btn-sair" class="btn" type="button">Sair</button>
+      </div>
+    </header>
+    <div id="aviso-execucao" class="aviso" hidden></div>
+    <nav class="abas" role="tablist">
+      <button type="button" class="aba" data-aba="produtos" aria-selected="true">Produtos</button>
+      <button type="button" class="aba" data-aba="agrupamentos" aria-selected="false">Agrupamentos</button>
+      <button type="button" class="aba" data-aba="avaliacoes" aria-selected="false">Avaliações</button>
+      <button type="button" class="aba" data-aba="historico" aria-selected="false">Histórico</button>
+      <button type="button" class="aba" data-aba="blog" aria-selected="false">Blog</button>
+    </nav>
+    <main id="conteudo"></main>
+  </section>
+</div>
+<dialog id="zoom"><img alt=""><p class="fraco"></p><button type="button" class="btn" data-fechar>Fechar</button></dialog>
+</body>
+</html>
