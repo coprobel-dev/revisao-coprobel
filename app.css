@@ -63,3 +63,6 @@ dialog#zoom img{max-width:100%;max-height:78vh;display:block;margin:0 auto}
 .barra select,.barra input[type=text]{width:auto;min-width:220px}
 .desc.texto{white-space:pre-wrap}
 .gal figure:not(:has(.ph)){align-self:start;padding:.5rem}
+.subabas{display:flex;gap:.3rem;margin:-.3rem 0 1rem;border-bottom:1px solid var(--borda)}
+.subaba{border:none;background:none;padding:.45rem .9rem;cursor:pointer;font:inherit;color:var(--fraco);border-bottom:2px solid transparent}
+.subaba[aria-selected=true]{color:var(--pri);border-bottom-color:var(--pri);font-weight:600}

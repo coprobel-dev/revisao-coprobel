@@ -14,7 +14,7 @@
   const imgSegura = u => (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(u || '') ? u : urlSegura(u));
 
   let token = '', login = '';
-  const S = { aba: 'produtos', filtro: 'todos', atual: null, resultado: null, acum: 0, prontas: [],
+  const S = { aba: 'produtos', sub: 'lista', filtro: 'todos', atual: null, resultado: null, acum: 0, prontas: [],
               dados: { dec: {}, agr: {}, ava: {} }, mudou: { dec: new Set(), agr: new Set(), ava: new Set() },
               hist: [], histArq: [], histSel: '', busca: '',
               frentes: [], itens: {}, decF: {}, mudouF: {}, recados: {} };
@@ -188,14 +188,18 @@
 
   // ---------------- telas ----------------
   function render() {
-    const abas = [['produtos', 'Produtos'], ['agrupamentos', 'Agrupamentos'], ['avaliacoes', 'Avaliações'],
+    const nP = (S.atual.produtos || []).length;
+    const abas = [['produtos', 'Produtos' + (nP ? ` (${nP})` : '')],
       ...S.frentes.map(f => ['f:' + f.id, f.nome + ((S.itens[f.id] || []).length ? ` (${S.itens[f.id].length})` : '')]), ['historico', 'Histórico']];
     $('#abas').innerHTML = abas.map(([id, nome]) => `<button type="button" class="aba" data-aba="${esc(id)}" aria-selected="${S.aba === id}">${esc(nome)}</button>`).join('');
     const c = $('#conteudo');
     if (S.aba.startsWith('f:')) { c.innerHTML = telaFrente(S.frentes.find(f => 'f:' + f.id === S.aba)); carregarMidias(); return; }
-    if (S.aba === 'produtos') c.innerHTML = telaProdutos();
-    else if (S.aba === 'agrupamentos') c.innerHTML = telaAgrupamentos();
-    else if (S.aba === 'avaliacoes') c.innerHTML = telaAvaliacoes();
+    if (S.aba === 'produtos') {
+      const nA = (S.atual.agrupamentos || []).length, nV = (S.atual.produtos || []).filter(p => p.avaliacoes && p.avaliacoes.length).length;
+      const subs = [['lista', 'Produtos'], ['agrupamentos', 'Agrupamentos' + (nA ? ` (${nA})` : '')], ['avaliacoes', 'Avaliações' + (nV ? ` (${nV})` : '')]];
+      c.innerHTML = `<nav class="subabas">${subs.map(([id, n]) => `<button type="button" class="subaba" data-sub="${id}" aria-selected="${S.sub === id}">${esc(n)}</button>`).join('')}</nav>` +
+        (S.sub === 'agrupamentos' ? telaAgrupamentos() : S.sub === 'avaliacoes' ? telaAvaliacoes() : telaProdutos());
+    }
     else if (S.aba === 'historico') { c.innerHTML = '<p class="fraco">Carregando histórico…</p>'; carregarHistorico(); }
     else { S.aba = 'produtos'; render(); }
   }
@@ -272,7 +276,7 @@
   function telaAgrupamentos() {
     const gs = S.atual.agrupamentos || [];
     if (!gs.length) return '<div class="vazio">Nenhum agrupamento sugerido.</div>';
-    return `<p class="fraco">Criar = gravo o agrupamento ao aplicar, desde que nenhum produto já esteja em outro e o seletor exista no tema. Se houver conflito, aparece no resumo e no histórico.</p>` +
+    return `<p class="fraco"><strong>Criar</strong>: ao clicar em "Aplicar decisões", o agrupamento é gravado na Shopify (se nenhum produto já estiver em outro agrupamento e o seletor existir no tema; se houver conflito, aparece no resumo e no histórico). <strong>Ignorar</strong>: descarta a sugestão, nada é gravado. Nos dois casos a sugestão some da lista depois de aplicar.</p>` +
       gs.map(g => { const d = S.dados.agr[g.id] || {};
         return `<article class="card ${d.status ? 'marcado' : ''}" data-agr="${esc(g.id)}" data-origem="${esc(g.origem_pid)}">
           <div class="card-h"><h3>${esc(g.identificador)}</h3><span class="esp"></span><span class="chip">${esc(g.seletor || 'versões')}</span>${g.metaobjeto_existente ? '<span class="chip">incluir no existente</span>' : ''}</div>
@@ -369,6 +373,7 @@
   // ---------------- eventos ----------------
   document.addEventListener('click', async e => {
     const t = e.target.closest('button, [data-zoom]'); if (!t) return;
+    if (t.matches('.subaba')) { S.sub = t.dataset.sub; render(); return; }
     if (t.matches('.aba')) { S.aba = t.dataset.aba; if (S.aba === 'historico') { S.histArq = []; } render(); return; }
     if (t.dataset.recado) {
       const txt = ($('#recado').value || '').trim(); if (!txt) return; t.disabled = true;
