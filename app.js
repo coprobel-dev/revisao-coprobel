@@ -16,7 +16,8 @@
   let token = '', login = '';
   const S = { aba: 'produtos', filtro: 'todos', atual: null, resultado: null, acum: 0, prontas: [],
               dados: { dec: {}, agr: {}, ava: {} }, mudou: { dec: new Set(), agr: new Set(), ava: new Set() },
-              hist: [], histArq: [], histSel: '', busca: '' };
+              hist: [], histArq: [], histSel: '', busca: '',
+              frentes: [], itens: {}, decF: {}, mudouF: {}, recados: {} };
 
   // ---------------- GitHub API ----------------
   async function gh(caminho, op = {}) {
@@ -79,13 +80,29 @@
       const r = await gh(repo('contents/avaliacoes/prontas'));
       S.prontas = r.ok ? (await r.json()).filter(f => f.name.endsWith('.csv')).map(f => f.path).sort().reverse() : [];
     } catch { S.prontas = []; }
+    await carregarFrentes();
     render();
     acompanharExecucao(false);
+  }
+  const RE_ID = /^[a-z0-9-]{1,80}$/;
+  async function carregarFrentes() {
+    const idx = await lerTexto('frentes/index.json');
+    S.frentes = ((idx ? JSON.parse(idx) : {}).frentes || []).filter(f => RE_ID.test(f.id || '') && f.tipo === 'generica');
+    await Promise.all(S.frentes.map(async f => {
+      const base = 'frentes/' + f.id + '/';
+      const r = await gh(repo('contents/' + base + 'pendentes'));
+      const arqs = r.ok ? (await r.json()).filter(x => x.name.endsWith('.json')) : [];
+      const itens = await Promise.all(arqs.map(async a => { try { return JSON.parse(await lerTexto(a.path)); } catch { return null; } }));
+      S.itens[f.id] = itens.filter(i => i && RE_ID.test(i.id || '')).sort((a, b) => String(a.criado_em || '').localeCompare(String(b.criado_em || '')));
+      const d = await lerJsonSha(base + 'decisoes.json'); S.decF[f.id] = d.dado || {};
+      S.mudouF[f.id] = S.mudouF[f.id] || new Set();
+      const rc = await lerTexto(base + 'recados.json'); S.recados[f.id] = rc ? JSON.parse(rc) : [];
+    }));
   }
 
   let timer = null;
   function marcarMudanca(tipo, chave) {
-    S.mudou[tipo].add(chave);
+    if (S.mudou[tipo]) S.mudou[tipo].add(chave);
     $('#salvo').textContent = 'Salvando…';
     clearTimeout(timer); timer = setTimeout(salvarTudo, 1200);
   }
@@ -101,6 +118,19 @@
             message: `Revisão: ${chaves.length} marcação(ões) (${login || 'usuário'})`,
             content: b64enc(JSON.stringify(dado, null, 1) + '\n'), ...(sha ? { sha } : {}) }) });
           if (r.ok) { S.dados[tipo] = dado; break; }
+          if (![409, 422].includes(r.status) || i === 3) throw new Error('Não salvou (' + r.status + ')');
+        }
+      }
+      for (const f of S.frentes) {
+        const ch = S.mudouF[f.id]; if (!ch || !ch.size) continue;
+        const chaves = [...ch]; ch.clear(); const cam = 'frentes/' + f.id + '/decisoes.json';
+        for (let i = 0; i < 4; i++) {
+          const { dado, sha } = await lerJsonSha(cam);
+          for (const k of chaves) { if (S.decF[f.id][k]) dado[k] = S.decF[f.id][k]; else delete dado[k]; }
+          const r = await gh(repo('contents/' + cam), { method: 'PUT', body: JSON.stringify({
+            message: `Revisão ${f.nome}: ${chaves.length} marcação(ões) (${login || 'usuário'})`,
+            content: b64enc(JSON.stringify(dado, null, 1) + '\n'), ...(sha ? { sha } : {}) }) });
+          if (r.ok) { S.decF[f.id] = dado; break; }
           if (![409, 422].includes(r.status) || i === 3) throw new Error('Não salvou (' + r.status + ')');
         }
       }
@@ -158,13 +188,16 @@
 
   // ---------------- telas ----------------
   function render() {
-    document.querySelectorAll('.aba').forEach(b => b.setAttribute('aria-selected', String(b.dataset.aba === S.aba)));
+    const abas = [['produtos', 'Produtos'], ['agrupamentos', 'Agrupamentos'], ['avaliacoes', 'Avaliações'],
+      ...S.frentes.map(f => ['f:' + f.id, f.nome + ((S.itens[f.id] || []).length ? ` (${S.itens[f.id].length})` : '')]), ['historico', 'Histórico']];
+    $('#abas').innerHTML = abas.map(([id, nome]) => `<button type="button" class="aba" data-aba="${esc(id)}" aria-selected="${S.aba === id}">${esc(nome)}</button>`).join('');
     const c = $('#conteudo');
+    if (S.aba.startsWith('f:')) { c.innerHTML = telaFrente(S.frentes.find(f => 'f:' + f.id === S.aba)); carregarMidias(); return; }
     if (S.aba === 'produtos') c.innerHTML = telaProdutos();
     else if (S.aba === 'agrupamentos') c.innerHTML = telaAgrupamentos();
     else if (S.aba === 'avaliacoes') c.innerHTML = telaAvaliacoes();
     else if (S.aba === 'historico') { c.innerHTML = '<p class="fraco">Carregando histórico…</p>'; carregarHistorico(); }
-    else c.innerHTML = '<div class="vazio">Aprovação dos posts do blog: em breve nesta aba.</div>';
+    else { S.aba = 'produtos'; render(); }
   }
 
   function resumoUltima() {
@@ -265,11 +298,58 @@
         <button type="button" class="btn bad" data-av="rejeitado" aria-pressed="${d.status === 'rejeitado'}">Rejeitar todas</button></div></div></article>`; }).join('');
   }
 
+  function telaFrente(f) {
+    if (!f) return '';
+    const itens = S.itens[f.id] || [], dec = S.decF[f.id] || {}, rec = S.recados[f.id] || [];
+    const recados = `<div class="card"><div class="card-h"><h3>Recados com o gerente de ${esc(f.nome)}</h3></div><div class="card-b">
+      ${rec.slice(-8).map(r => `<div class="${r.de === 'usuario' ? '' : 'obs'}"><strong>${r.de === 'usuario' ? 'Você' : 'Gerente'}</strong> <span class="fraco">${esc(new Date(r.em).toLocaleString('pt-BR'))}</span><br>${esc(r.texto)}</div>`).join('') || '<span class="fraco">Nenhum recado ainda.</span>'}
+      <div class="decidir"><textarea id="recado" maxlength="4000" placeholder="Escreva um recado para o gerente (o mensageiro leva na próxima passada)"></textarea>
+      <button type="button" class="btn primario" data-recado="${esc(f.id)}">Enviar</button></div></div></div>`;
+    if (!itens.length) return recados + `<div class="vazio">Nada esperando revisão em ${esc(f.nome)}.</div>`;
+    return recados + itens.map(i => { const d = dec[i.id] || {};
+      const midias = (i.midias || []).map((m, k) => {
+        if (m.arquivo && /^frentes\/[a-z0-9-]+\/midia\/[A-Za-z0-9._-]+\.(jpg|jpeg|png|webp)$/.test(m.arquivo))
+          return `<figure><div class="ph"><img data-arquivo="${esc(m.arquivo)}" alt="${esc(m.legenda || '')}"></div><figcaption>${esc(m.legenda || m.tipo || '')}</figcaption></figure>`;
+        if (/^https:\/\//.test(m.url || '')) return `<figure><figcaption><a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer">${esc(m.legenda || 'Abrir ' + (m.tipo || 'link'))}</a></figcaption></figure>`;
+        return '';
+      }).join('');
+      return `<article class="card ${d.status ? 'marcado' : ''}" data-frente="${esc(f.id)}" data-item="${esc(i.id)}">
+        <div class="card-h"><h3>${esc(i.titulo)}</h3><span class="esp"></span><span class="chip">${esc(i.tipo || '')}</span>${i.versao > 1 ? `<span class="chip">versão ${esc(i.versao)}</span>` : ''}${d.status ? `<span class="chip ${esc(d.status)}">${esc(d.status)}</span>` : ''}</div>
+        <div class="card-b"><div class="fraco">${esc(i.criado_por || '')}${i.criado_em ? ' · ' + esc(new Date(i.criado_em).toLocaleString('pt-BR')) : ''}${i.prazo ? ' · prazo ' + esc(i.prazo) : ''}</div>
+          ${i.resumo ? `<div>${esc(i.resumo)}</div>` : ''}
+          ${midias ? `<div class="gal">${midias}</div>` : ''}
+          ${i.html ? `<div class="desc">${descricaoSegura(i.html)}</div>` : (i.texto ? `<div class="desc texto">${esc(i.texto)}</div>` : '')}
+          ${(i.perguntas || []).length ? `<div class="obs"><strong>Perguntas do gerente:</strong><br>${i.perguntas.map(esc).join('<br>')}</div>` : ''}
+          ${i.obs ? `<div class="obs">${esc(i.obs)}</div>` : ''}
+          <div class="decidir"><button type="button" class="btn ok" data-fst="aprovado" aria-pressed="${d.status === 'aprovado'}">Aprovar</button>
+          <button type="button" class="btn aj" data-fst="ajustar" aria-pressed="${d.status === 'ajustar'}">Ajustar</button>
+          <button type="button" class="btn bad" data-fst="rejeitado" aria-pressed="${d.status === 'rejeitado'}">Rejeitar</button>
+          <textarea data-fnota maxlength="4000" placeholder="Resposta / o que ajustar">${esc(d.nota || '')}</textarea></div></div></article>`; }).join('');
+  }
+  async function carregarMidias() {
+    for (const img of document.querySelectorAll('img[data-arquivo]')) {
+      try { const r = await gh(repo('contents/' + img.dataset.arquivo), { accept: 'application/vnd.github.raw+json' });
+        if (r.ok) img.src = URL.createObjectURL(await r.blob()); } catch { /* sem miniatura */ }
+    }
+  }
+  async function enviarRecado(fid, texto) {
+    const cam = 'frentes/' + fid + '/recados.json';
+    for (let i = 0; i < 4; i++) {
+      const { dado, sha } = await lerJsonSha(cam); const lista = Array.isArray(dado) ? dado : [];
+      lista.push({ de: 'usuario', por: login, texto: texto.slice(0, 4000), em: new Date().toISOString(), lido: false });
+      const r = await gh(repo('contents/' + cam), { method: 'PUT', body: JSON.stringify({ message: `Recado para o gerente (${login})`,
+        content: b64enc(JSON.stringify(lista, null, 1) + '\n'), ...(sha ? { sha } : {}) }) });
+      if (r.ok) { S.recados[fid] = lista; return true; }
+    }
+    return false;
+  }
+
   async function carregarHistorico() {
     try {
       if (!S.histArq.length) {
-        const r = await gh(repo('contents/historico'));
-        S.histArq = r.ok ? (await r.json()).filter(f => f.name.endsWith('.jsonl')).map(f => f.path).sort().reverse() : [];
+        const pastas = ['historico', ...S.frentes.map(f => 'frentes/' + f.id + '/historico')];
+        const listas = await Promise.all(pastas.map(async p => { const r = await gh(repo('contents/' + p)); return r.ok ? (await r.json()).filter(f => f.name.endsWith('.jsonl')).map(f => f.path) : []; }));
+        S.histArq = listas.flat().sort((a, b) => b.split('/').pop().localeCompare(a.split('/').pop()) || a.localeCompare(b));
         S.histSel = S.histArq[0] || '';
       }
       const txt = S.histSel ? await lerTexto(S.histSel) : '';
@@ -278,18 +358,29 @@
     if (S.aba !== 'historico') return;
     const b = S.busca.toLowerCase();
     const linhas = S.hist.filter(h => !b || JSON.stringify(h).toLowerCase().includes(b));
-    $('#conteudo').innerHTML = `<div class="barra"><select id="hist-arq">${S.histArq.map(f => `<option ${f === S.histSel ? 'selected' : ''} value="${esc(f)}">${esc(f.split('/').pop().replace('.jsonl', ''))}</option>`).join('')}</select>
+    $('#conteudo').innerHTML = `<div class="barra"><select id="hist-arq">${S.histArq.map(f => `<option ${f === S.histSel ? 'selected' : ''} value="${esc(f)}">${esc((f.startsWith('frentes/') ? (S.frentes.find(x => f.startsWith('frentes/' + x.id + '/')) || {}).nome : 'Produtos') + ' · ' + f.split('/').pop().replace('.jsonl', ''))}</option>`).join('')}</select>
       <input type="text" id="hist-busca" placeholder="Filtrar (produto, status, pessoa…)" value="${esc(S.busca)}"></div>
       ${linhas.length ? `<table class="lista-hist"><thead><tr><th>Quando</th><th>Quem</th><th>Área</th><th>Item</th><th>Decisão</th><th>O que foi feito</th></tr></thead><tbody>
       ${linhas.map(h => `<tr><td>${esc(new Date(h.quando).toLocaleString('pt-BR'))}</td><td>${esc(h.por)}</td><td>${esc(h.modulo)}</td>
-        <td>${esc(h.titulo || h.identificador || h.pid || h.id)}${h.nota ? `<div class="fraco">${esc(h.nota)}</div>` : ''}</td><td>${esc(h.status)}</td>
+        <td>${esc(h.titulo || h.identificador || h.pid || h.id)}${h.resposta ? `<div>${esc(h.resposta)}</div>` : ''}${h.nota ? `<div class="fraco">${esc(h.nota)}</div>` : ''}</td><td>${esc(h.status)}</td>
         <td>${(h.operacoes || []).map(esc).join('<br>')}${h.erro ? `<div class="erro">${esc(h.erro)}</div>` : ''}</td></tr>`).join('')}</tbody></table>` : '<div class="vazio">Nada registrado ainda.</div>'}`;
   }
 
   // ---------------- eventos ----------------
   document.addEventListener('click', async e => {
     const t = e.target.closest('button, [data-zoom]'); if (!t) return;
-    if (t.matches('.aba')) { S.aba = t.dataset.aba; render(); return; }
+    if (t.matches('.aba')) { S.aba = t.dataset.aba; if (S.aba === 'historico') { S.histArq = []; } render(); return; }
+    if (t.dataset.recado) {
+      const txt = ($('#recado').value || '').trim(); if (!txt) return; t.disabled = true;
+      const ok = await enviarRecado(t.dataset.recado, txt); $('#salvo').textContent = ok ? 'Recado enviado' : 'Recado não foi enviado'; render(); return;
+    }
+    const fc = t.closest('[data-item]');
+    if (fc && t.dataset.fst) {
+      const fid = fc.dataset.frente, id = fc.dataset.item, d = { ...(S.decF[fid][id] || { nota: '' }) };
+      d.status = d.status === t.dataset.fst ? null : t.dataset.fst; d.por = login; d.em = new Date().toISOString();
+      if (!d.status && !d.nota) delete S.decF[fid][id]; else S.decF[fid][id] = d;
+      S.mudouF[fid].add(id); marcarMudanca('f', null); render(); return;
+    }
     if (t.id === 'btn-sair') { sair(''); return; }
     if (t.id === 'btn-aplicar') { aplicar(); return; }
     if (t.matches('[data-fechar]')) { $('#zoom').close(); return; }
@@ -346,13 +437,17 @@
       it[i][f] = f === 'excluir' ? t.checked : (f === 'nota' ? +t.value : t.value);
       d.itens = it; S.dados.ava[pid] = d; marcarMudanca('ava', pid);
       if (f === 'excluir') render();
+    } else if (t.matches('[data-fnota]')) {
+      const fc = t.closest('[data-item]'), fid = fc.dataset.frente, id = fc.dataset.item;
+      const d = { status: null, ...(S.decF[fid][id] || {}) }; d.nota = t.value; d.por = login; d.em = new Date().toISOString();
+      S.decF[fid][id] = d; S.mudouF[fid].add(id); marcarMudanca('f', null);
     } else if (t.id === 'hist-busca') { S.busca = t.value; clearTimeout(t._t); t._t = setTimeout(carregarHistorico, 300); }
   });
   document.addEventListener('change', e => {
     if (e.target.id === 'filtro') { S.filtro = e.target.value; render(); }
     if (e.target.id === 'hist-arq') { S.histSel = e.target.value; carregarHistorico(); }
   });
-  window.addEventListener('beforeunload', e => { if (['dec', 'agr', 'ava'].some(k => S.mudou[k].size)) { e.preventDefault(); } });
+  window.addEventListener('beforeunload', e => { if (['dec', 'agr', 'ava'].some(k => S.mudou[k].size) || Object.values(S.mudouF).some(x => x.size)) { e.preventDefault(); } });
 
   $('#form-login').addEventListener('submit', e => { e.preventDefault(); entrar($('#token').value, $('#lembrar').checked); });
   const t = guardado();
