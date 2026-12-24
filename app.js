@@ -14,10 +14,10 @@
   const imgSegura = u => (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(u || '') ? u : urlSegura(u));
 
   let token = '', login = '';
-  const S = { aba: 'produtos', sub: 'lista', filtro: 'todos', atual: null, resultado: null, acum: 0, prontas: [],
+  const S = { aba: 'hoje', sub: 'lista', filtro: 'todos', atual: null, resultado: null, acum: 0, prontas: [],
               dados: { dec: {}, agr: {}, ava: {} }, mudou: { dec: new Set(), agr: new Set(), ava: new Set() },
               hist: [], histArq: [], histSel: '', busca: '',
-              frentes: [], itens: {}, decF: {}, mudouF: {}, recados: {}, frentesRec: [], mudouR: {},
+              frentes: [], itens: {}, decF: {}, mudouF: {}, recados: {}, frentesRec: [], mudouR: {}, estado: {},
               rec: { aba: 'abertos', frente: '', imp: '', urg: '', tipo: '', busca: '', abertos: new Set(), rasc: {}, novo: false } };
 
   // ---------------- GitHub API ----------------
@@ -88,8 +88,10 @@
   const RE_ID = /^[a-z0-9-]{1,80}$/;
   async function carregarFrentes() {
     const idx = await lerTexto('frentes/index.json');
-    S.frentesRec = ((idx ? JSON.parse(idx) : {}).frentes || []).filter(f => RE_ID.test(f.id || '')); // recados: todas, inclusive Produtos
-    S.frentes = S.frentesRec.filter(f => f.tipo === 'generica');
+    // "oculta": frente que ainda não começou; "recados": false = o mensageiro dela não leva recados
+    const visiveis = ((idx ? JSON.parse(idx) : {}).frentes || []).filter(f => RE_ID.test(f.id || '') && !f.oculta);
+    S.frentesRec = visiveis.filter(f => f.recados !== false);
+    S.frentes = visiveis.filter(f => f.tipo === 'generica');
     await Promise.all(S.frentesRec.map(async f => {
       const rc = await lerTexto('frentes/' + f.id + '/recados.json'); const l = rc ? JSON.parse(rc) : [];
       S.recados[f.id] = Array.isArray(l) ? l : []; S.mudouR[f.id] = S.mudouR[f.id] || {};
@@ -102,6 +104,7 @@
       S.itens[f.id] = itens.filter(i => i && RE_ID.test(i.id || '')).sort((a, b) => String(a.criado_em || '').localeCompare(String(b.criado_em || '')));
       const d = await lerJsonSha(base + 'decisoes.json'); S.decF[f.id] = d.dado || {};
       S.mudouF[f.id] = S.mudouF[f.id] || new Set();
+      const e = await lerTexto(base + 'estado.json'); try { S.estado[f.id] = e ? JSON.parse(e) : {}; } catch { S.estado[f.id] = {}; }
     }));
   }
 
@@ -201,10 +204,12 @@
   function render() {
     const nP = (S.atual.produtos || []).length;
     const nR = todasConversas().filter(naoLida).length;
-    const abas = [['recados', 'Recados' + (nR ? ` (${nR} não lido${nR > 1 ? 's' : ''})` : '')], ['produtos', 'Produtos' + (nP ? ` (${nP})` : '')],
+    const abas = [['hoje', 'Hoje'], ['recados', 'Recados' + (nR ? ` (${nR} não lido${nR > 1 ? 's' : ''})` : '')], ['produtos', 'Produtos' + (nP ? ` (${nP})` : '')],
       ...S.frentes.map(f => ['f:' + f.id, f.nome + ((S.itens[f.id] || []).length ? ` (${S.itens[f.id].length})` : '')]), ['historico', 'Histórico']];
     $('#abas').innerHTML = abas.map(([id, nome]) => `<button type="button" class="aba" data-aba="${esc(id)}" aria-selected="${S.aba === id}">${esc(nome)}</button>`).join('');
+    $('#btn-aplicar').hidden = S.aba !== 'produtos'; // o botão só aplica decisões de Produtos
     const c = $('#conteudo');
+    if (S.aba === 'hoje') { c.innerHTML = telaHoje(); return; }
     if (S.aba.startsWith('f:')) { c.innerHTML = telaFrente(S.frentes.find(f => 'f:' + f.id === S.aba)); carregarMidias(); return; }
     if (S.aba === 'recados') { c.innerHTML = telaRecados(); return; }
     if (S.aba === 'produtos') {
@@ -215,6 +220,36 @@
     }
     else if (S.aba === 'historico') { c.innerHTML = '<p class="fraco">Carregando histórico…</p>'; carregarHistorico(); }
     else { S.aba = 'produtos'; render(); }
+  }
+
+  // ---------------- hoje ----------------
+  const LIMITE_H = { mensageiro: 15, gerente: 30, lista: 30 }; // horas sem sinal até alertar (o mensageiro não roda à noite)
+  function sinal(quando, tipo) {
+    const t = Date.parse(quando || ''); if (Number.isNaN(t)) return '<span class="chip">sem registro ainda</span>';
+    const h = (Date.now() - t) / 36e5, txt = h < 1 ? 'há menos de 1 h' : h < 48 ? `há ${Math.floor(h)} h` : `há ${Math.floor(h / 24)} dias`;
+    return h > LIMITE_H[tipo] ? `<span class="chip urg-urgente">Pode ter parado: ${txt}</span>` : `<span class="chip aprovado">Em dia: ${txt}</span>`;
+  }
+  function telaHoje() {
+    const linhas = [], ps = S.atual.produtos || [], ags = S.atual.agrupamentos || [], nd = o => Object.values(o).filter(d => d && d.status).length;
+    const linha = (aba, frente, txt, chips = '', sub = '') => linhas.push(`<button type="button" class="hoje-l" data-ir="${esc(aba)}" data-ir-sub="${esc(sub)}"><span class="chip">${esc(frente)}</span><span class="hoje-t">${txt}</span>${chips}</button>`);
+    S.frentes.forEach(f => (S.itens[f.id] || []).filter(i => !((S.decF[f.id] || {})[i.id] || {}).status)
+      .sort((a, b) => (diasPrazo(a) ?? 9999) - (diasPrazo(b) ?? 9999))
+      .forEach(i => linha('f:' + f.id, f.nome, esc(i.titulo), textoPrazo(i) ? `<span class="chip urg-${urgencia(i)}">${esc(textoPrazo(i))}</span>` : '')));
+    const sp = ps.filter(p => !(S.dados.dec[p.pid] || {}).status).length, sa = ags.filter(g => !S.dados.agr[g.id]).length;
+    const sv = ps.filter(p => p.avaliacoes && p.avaliacoes.length && !(S.dados.ava[p.pid] || {}).status).length;
+    if (sp) linha('produtos', 'Produtos', `${sp} produto${sp > 1 ? 's' : ''} sem marcação`, '', 'lista');
+    if (sa) linha('produtos', 'Produtos', `${sa} agrupamento${sa > 1 ? 's' : ''} sem marcação`, '', 'agrupamentos');
+    if (sv) linha('produtos', 'Produtos', `Avaliações de ${sv} produto${sv > 1 ? 's' : ''} sem marcação`, '', 'avaliacoes');
+    const pr = nd(S.dados.dec) + nd(S.dados.agr) + nd(S.dados.ava);
+    if (pr) linha('produtos', 'Produtos', `${pr} decis${pr > 1 ? 'ões marcadas' : 'ão marcada'}: falta clicar em "Aplicar decisões"`, '<span class="chip urg-semana">Falta aplicar</span>', 'lista');
+    const rec = todasConversas().filter(c => !c.raiz.resolvido && !comGerente(c) && (impRec(c.raiz) === 'alta' || ['urgente', 'semana'].includes(urgencia(c.raiz)))).sort(ordemRec);
+    const outros = todasConversas().filter(c => !c.raiz.resolvido).length - rec.length;
+    return `<h2>Esperando a sua decisão</h2>${linhas.length ? `<div class="card hoje">${linhas.join('')}</div>` : '<div class="vazio">Nada esperando decisão.</div>'}
+      <h2>Recados importantes ou com prazo em até 7 dias</h2>${rec.length ? rec.map(cartaoRecado).join('') : '<div class="vazio">Nenhum recado importante ou perto do prazo.</div>'}
+      ${outros > 0 ? `<p><button type="button" class="btn" data-ir="recados">Ver os outros ${outros} em aberto</button></p>` : ''}
+      <h2>Estado das frentes</h2><div class="card"><div class="card-b"><table class="dados estado">
+        ${S.frentes.map(f => { const e = S.estado[f.id] || {}; return `<tr><th>${esc(f.nome)}</th><td>Mensageiro ${sinal(e.mensageiro, 'mensageiro')}</td><td>Gerente ${sinal(e.gerente, 'gerente')}</td></tr>`; }).join('')}
+        <tr><th>Produtos</th><td colspan="2">Lista para revisão ${sinal(S.atual.gerado_em, 'lista')}</td></tr></table></div></div>`;
   }
 
   function resumoUltima() {
@@ -526,6 +561,7 @@
     const t = e.target.closest('button, [data-zoom]'); if (!t) return;
     if (t.dataset.sub) { S.sub = t.dataset.sub; render(); return; }
     if (t.matches('.aba')) { S.aba = t.dataset.aba; if (S.aba === 'historico') { S.histArq = []; } render(); return; }
+    if (t.dataset.ir) { S.aba = t.dataset.ir; if (t.dataset.irSub) S.sub = t.dataset.irSub; render(); window.scrollTo(0, 0); return; }
     if (await cliqueRecado(t)) return;
     const fc = t.closest('[data-item]');
     if (fc && t.dataset.fst) {

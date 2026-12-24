@@ -86,3 +86,9 @@ dialog#zoom img{max-width:100%;max-height:78vh;display:block;margin:0 auto}
 input[type=date]{padding:.45rem;border:1px solid var(--borda);border-radius:8px;font:inherit;background:#fff}
 @media (max-width:600px){.subabas{flex-wrap:wrap}.subaba{padding:.35rem .6rem}
 .barra.filtros{display:grid;grid-template-columns:1fr 1fr}.barra.filtros>*{min-width:0!important;width:100%!important}.barra.filtros .esp{display:none}}
+h2{font-size:1.1rem;margin:1.4rem 0 .6rem}
+.hoje-l{display:flex;gap:.6rem;align-items:center;width:100%;text-align:left;border:none;border-bottom:1px solid var(--borda);background:none;font:inherit;color:inherit;padding:.7rem 1rem;cursor:pointer}
+.hoje-l:last-child{border-bottom:none}.hoje-l:hover{background:#faf8f6}.hoje-t{flex:1}
+table.estado th{width:110px}table.estado .chip{margin-left:.3rem}
+@media (max-width:600px){table.estado tr{display:block;border-bottom:1px solid var(--borda);padding:.3rem 0}table.estado th,table.estado td{display:block;border:none;width:auto;padding:.15rem 0}}
+@media (max-width:600px){.hoje-l{flex-wrap:wrap}.hoje-t{flex-basis:100%;order:3}}
