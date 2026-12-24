@@ -95,6 +95,7 @@
     await Promise.all(S.frentesRec.map(async f => {
       const rc = await lerTexto('frentes/' + f.id + '/recados.json'); const l = rc ? JSON.parse(rc) : [];
       S.recados[f.id] = Array.isArray(l) ? l : []; S.mudouR[f.id] = S.mudouR[f.id] || {};
+      const e = await lerTexto('frentes/' + f.id + '/estado.json'); try { S.estado[f.id] = e ? JSON.parse(e) : {}; } catch { S.estado[f.id] = {}; }
     }));
     await Promise.all(S.frentes.map(async f => {
       const base = 'frentes/' + f.id + '/';
@@ -104,7 +105,6 @@
       S.itens[f.id] = itens.filter(i => i && RE_ID.test(i.id || '')).sort((a, b) => String(a.criado_em || '').localeCompare(String(b.criado_em || '')));
       const d = await lerJsonSha(base + 'decisoes.json'); S.decF[f.id] = d.dado || {};
       S.mudouF[f.id] = S.mudouF[f.id] || new Set();
-      const e = await lerTexto(base + 'estado.json'); try { S.estado[f.id] = e ? JSON.parse(e) : {}; } catch { S.estado[f.id] = {}; }
     }));
   }
 
@@ -215,7 +215,7 @@
     if (S.aba === 'produtos') {
       const nA = (S.atual.agrupamentos || []).length, nV = (S.atual.produtos || []).filter(p => p.avaliacoes && p.avaliacoes.length).length;
       const subs = [['lista', 'Produtos'], ['agrupamentos', 'Agrupamentos' + (nA ? ` (${nA})` : '')], ['avaliacoes', 'Avaliações' + (nV ? ` (${nV})` : '')]];
-      c.innerHTML = `<nav class="subabas">${subs.map(([id, n]) => `<button type="button" class="subaba" data-sub="${id}" aria-selected="${S.sub === id}">${esc(n)}</button>`).join('')}</nav>` +
+      c.innerHTML = `<nav class="subabas">${subs.map(([id, n]) => `<button type="button" class="subaba" data-sub="${id}" aria-selected="${S.sub === id}">${esc(n)}</button>`).join('')}</nav>` + barraRecados(S.frentesRec.find(f => f.tipo === 'produtos')) +
         (S.sub === 'agrupamentos' ? telaAgrupamentos() : S.sub === 'avaliacoes' ? telaAvaliacoes() : telaProdutos());
     }
     else if (S.aba === 'historico') { c.innerHTML = '<p class="fraco">Carregando histórico…</p>'; carregarHistorico(); }
@@ -248,8 +248,8 @@
       <h2>Recados importantes ou com prazo em até 7 dias</h2>${rec.length ? rec.map(cartaoRecado).join('') : '<div class="vazio">Nenhum recado importante ou perto do prazo.</div>'}
       ${outros > 0 ? `<p><button type="button" class="btn" data-ir="recados">Ver os outros ${outros} em aberto</button></p>` : ''}
       <h2>Estado das frentes</h2><div class="card"><div class="card-b"><table class="dados estado">
-        ${S.frentes.map(f => { const e = S.estado[f.id] || {}; return `<tr><th>${esc(f.nome)}</th><td>Mensageiro ${sinal(e.mensageiro, 'mensageiro')}</td><td>Gerente ${sinal(e.gerente, 'gerente')}</td></tr>`; }).join('')}
-        <tr><th>Produtos</th><td colspan="2">Lista para revisão ${sinal(S.atual.gerado_em, 'lista')}</td></tr></table></div></div>`;
+        ${S.frentesRec.map(f => { const e = S.estado[f.id] || {}; return `<tr><th>${esc(f.nome)}</th><td>Mensageiro ${sinal(e.mensageiro, 'mensageiro')}</td><td>Gerente ${sinal(e.gerente, 'gerente')}</td></tr>`; }).join('')}
+        <tr><th>Lista de Produtos</th><td colspan="2">Gerada ${sinal(S.atual.gerado_em, 'lista')}</td></tr></table></div></div>`;
   }
 
   function resumoUltima() {
@@ -352,13 +352,17 @@
         <button type="button" class="btn bad" data-av="rejeitado" aria-pressed="${d.status === 'rejeitado'}">Rejeitar todas</button></div></div></article>`; }).join('');
   }
 
+  function barraRecados(f) {
+    if (!f) return '';
+    const ab = todasConversas().filter(c => c.fid === f.id && !c.raiz.resolvido), nl = ab.filter(naoLida).length;
+    return `<div class="barra"><strong>Recados</strong><span>${ab.length} em aberto${nl ? ` · ${nl} não lido${nl > 1 ? 's' : ''}` : ''}</span><span class="esp"></span>
+      <button type="button" class="btn" data-rec-frente="${esc(f.id)}">Ver recados</button>
+      <button type="button" class="btn primario" data-rec-frente="${esc(f.id)}" data-novo="1">Escrever ao gerente</button></div>`;
+  }
   function telaFrente(f) {
     if (!f) return '';
     const itens = S.itens[f.id] || [], dec = S.decF[f.id] || {};
-    const ab = todasConversas().filter(c => c.fid === f.id && !c.raiz.resolvido).sort(ordemRec), nl = ab.filter(naoLida).length;
-    const recados = `<div class="barra"><strong>Recados</strong><span>${ab.length} em aberto${nl ? ` · ${nl} não lido${nl > 1 ? 's' : ''}` : ''}</span><span class="esp"></span>
-      <button type="button" class="btn" data-rec-frente="${esc(f.id)}">Ver recados</button>
-      <button type="button" class="btn primario" data-rec-frente="${esc(f.id)}" data-novo="1">Escrever ao gerente</button></div>`;
+    const recados = barraRecados(f);
     if (!itens.length) return recados + `<div class="vazio">Nada esperando revisão em ${esc(f.nome)}.</div>`;
     return recados + itens.map(i => { const d = dec[i.id] || {};
       const midias = (i.midias || []).map((m, k) => {
