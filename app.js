@@ -17,7 +17,8 @@
   const S = { aba: 'produtos', sub: 'lista', filtro: 'todos', atual: null, resultado: null, acum: 0, prontas: [],
               dados: { dec: {}, agr: {}, ava: {} }, mudou: { dec: new Set(), agr: new Set(), ava: new Set() },
               hist: [], histArq: [], histSel: '', busca: '',
-              frentes: [], itens: {}, decF: {}, mudouF: {}, recados: {} };
+              frentes: [], itens: {}, decF: {}, mudouF: {}, recados: {}, frentesRec: [], mudouR: {},
+              rec: { aba: 'abertos', frente: '', imp: '', urg: '', tipo: '', busca: '', abertos: new Set(), rasc: {}, novo: false } };
 
   // ---------------- GitHub API ----------------
   async function gh(caminho, op = {}) {
@@ -87,7 +88,12 @@
   const RE_ID = /^[a-z0-9-]{1,80}$/;
   async function carregarFrentes() {
     const idx = await lerTexto('frentes/index.json');
-    S.frentes = ((idx ? JSON.parse(idx) : {}).frentes || []).filter(f => RE_ID.test(f.id || '') && f.tipo === 'generica');
+    S.frentesRec = ((idx ? JSON.parse(idx) : {}).frentes || []).filter(f => RE_ID.test(f.id || '')); // recados: todas, inclusive Produtos
+    S.frentes = S.frentesRec.filter(f => f.tipo === 'generica');
+    await Promise.all(S.frentesRec.map(async f => {
+      const rc = await lerTexto('frentes/' + f.id + '/recados.json'); const l = rc ? JSON.parse(rc) : [];
+      S.recados[f.id] = Array.isArray(l) ? l : []; S.mudouR[f.id] = S.mudouR[f.id] || {};
+    }));
     await Promise.all(S.frentes.map(async f => {
       const base = 'frentes/' + f.id + '/';
       const r = await gh(repo('contents/' + base + 'pendentes'));
@@ -96,7 +102,6 @@
       S.itens[f.id] = itens.filter(i => i && RE_ID.test(i.id || '')).sort((a, b) => String(a.criado_em || '').localeCompare(String(b.criado_em || '')));
       const d = await lerJsonSha(base + 'decisoes.json'); S.decF[f.id] = d.dado || {};
       S.mudouF[f.id] = S.mudouF[f.id] || new Set();
-      const rc = await lerTexto(base + 'recados.json'); S.recados[f.id] = rc ? JSON.parse(rc) : [];
     }));
   }
 
@@ -133,6 +138,12 @@
           if (r.ok) { S.decF[f.id] = dado; break; }
           if (![409, 422].includes(r.status) || i === 3) throw new Error('Não salvou (' + r.status + ')');
         }
+      }
+      for (const f of S.frentesRec) {
+        const pend = S.mudouR[f.id]; if (!pend || !Object.keys(pend).length) continue;
+        S.mudouR[f.id] = {};
+        const ok = await gravarRecados(f.id, l => l.forEach(m => Object.assign(m, pend[idRec(m)] || {})), 'Recados: marcações');
+        if (!ok) { for (const k in pend) S.mudouR[f.id][k] = { ...pend[k], ...S.mudouR[f.id][k] }; throw new Error('recados não salvos'); }
       }
       $('#salvo').textContent = 'Salvo';
     } catch (e) { $('#salvo').textContent = 'Erro ao salvar: ' + e.message; }
@@ -189,11 +200,13 @@
   // ---------------- telas ----------------
   function render() {
     const nP = (S.atual.produtos || []).length;
-    const abas = [['produtos', 'Produtos' + (nP ? ` (${nP})` : '')],
+    const nR = todasConversas().filter(naoLida).length;
+    const abas = [['recados', 'Recados' + (nR ? ` (${nR} não lido${nR > 1 ? 's' : ''})` : '')], ['produtos', 'Produtos' + (nP ? ` (${nP})` : '')],
       ...S.frentes.map(f => ['f:' + f.id, f.nome + ((S.itens[f.id] || []).length ? ` (${S.itens[f.id].length})` : '')]), ['historico', 'Histórico']];
     $('#abas').innerHTML = abas.map(([id, nome]) => `<button type="button" class="aba" data-aba="${esc(id)}" aria-selected="${S.aba === id}">${esc(nome)}</button>`).join('');
     const c = $('#conteudo');
     if (S.aba.startsWith('f:')) { c.innerHTML = telaFrente(S.frentes.find(f => 'f:' + f.id === S.aba)); carregarMidias(); return; }
+    if (S.aba === 'recados') { c.innerHTML = telaRecados(); return; }
     if (S.aba === 'produtos') {
       const nA = (S.atual.agrupamentos || []).length, nV = (S.atual.produtos || []).filter(p => p.avaliacoes && p.avaliacoes.length).length;
       const subs = [['lista', 'Produtos'], ['agrupamentos', 'Agrupamentos' + (nA ? ` (${nA})` : '')], ['avaliacoes', 'Avaliações' + (nV ? ` (${nV})` : '')]];
@@ -306,11 +319,11 @@
 
   function telaFrente(f) {
     if (!f) return '';
-    const itens = S.itens[f.id] || [], dec = S.decF[f.id] || {}, rec = S.recados[f.id] || [];
-    const recados = `<div class="card"><div class="card-h"><h3>Recados com o gerente de ${esc(f.nome)}</h3></div><div class="card-b">
-      ${rec.slice(-8).map(r => `<div class="${r.de === 'usuario' ? '' : 'obs'}"><strong>${r.de === 'usuario' ? 'Você' : 'Gerente'}</strong> <span class="fraco">${esc(new Date(r.em).toLocaleString('pt-BR'))}</span><br>${esc(r.texto)}</div>`).join('') || '<span class="fraco">Nenhum recado ainda.</span>'}
-      <div class="decidir"><textarea id="recado" maxlength="4000" placeholder="Escreva um recado para o gerente (o mensageiro leva na próxima passada)"></textarea>
-      <button type="button" class="btn primario" data-recado="${esc(f.id)}">Enviar</button></div></div></div>`;
+    const itens = S.itens[f.id] || [], dec = S.decF[f.id] || {};
+    const ab = todasConversas().filter(c => c.fid === f.id && !c.raiz.resolvido).sort(ordemRec), nl = ab.filter(naoLida).length;
+    const recados = `<div class="barra"><strong>Recados</strong><span>${ab.length} em aberto${nl ? ` · ${nl} não lido${nl > 1 ? 's' : ''}` : ''}</span><span class="esp"></span>
+      <button type="button" class="btn" data-rec-frente="${esc(f.id)}">Ver recados</button>
+      <button type="button" class="btn primario" data-rec-frente="${esc(f.id)}" data-novo="1">Escrever ao gerente</button></div>`;
     if (!itens.length) return recados + `<div class="vazio">Nada esperando revisão em ${esc(f.nome)}.</div>`;
     return recados + itens.map(i => { const d = dec[i.id] || {};
       const midias = (i.midias || []).map((m, k) => {
@@ -338,14 +351,150 @@
         if (r.ok) img.src = URL.createObjectURL(await r.blob()); } catch { /* sem miniatura */ }
     }
   }
-  async function enviarRecado(fid, texto) {
+  // ---------------- recados ----------------
+  // Recado: { id, de, texto, em, lido, importancia: alta|media|baixa, tipo, prazo: AAAA-MM-DD, resposta_a, resolvido, resolvido_em, resolvido_por }
+  // A urgência não é gravada: sai do prazo, para não envelhecer.
+  const IMP = { alta: 'Importante', media: 'Normal', baixa: 'Pode esperar' };
+  const TIPO = { decisao: 'Decisão', tarefa: 'Tarefa', duvida: 'Dúvida', aviso: 'Aviso' };
+  const URG = { urgente: 'Urgente', semana: 'Esta semana', depois: 'Mais adiante', sem: 'Sem prazo' };
+  const RE_DATA = /^\d{4}-\d{2}-\d{2}$/;
+  const idRec = m => m.id || (m.em + '|' + String(m.texto).slice(0, 40)); // recados antigos não têm id
+  const impRec = m => IMP[m.importancia] ? m.importancia : 'media';
+  const novoId = () => crypto.randomUUID().replace(/-/g, '').slice(0, 10);
+  function diasPrazo(m) {
+    if (!RE_DATA.test(m.prazo || '')) return null;
+    const [a, me, d] = m.prazo.split('-').map(Number), h = new Date();
+    return Math.round((Date.UTC(a, me - 1, d) - Date.UTC(h.getFullYear(), h.getMonth(), h.getDate())) / 864e5);
+  }
+  const urgencia = m => { const d = diasPrazo(m); return d === null ? 'sem' : d <= 2 ? 'urgente' : d <= 7 ? 'semana' : 'depois'; };
+  function textoPrazo(m) {
+    const d = diasPrazo(m); if (d === null) return '';
+    const dt = m.prazo.split('-').reverse().slice(0, 2).join('/');
+    return d < 0 ? `Atrasado (${dt})` : d === 0 ? 'Vence hoje' : d === 1 ? 'Vence amanhã' : `Prazo ${dt} (${d} dias)`;
+  }
+  function todasConversas() {
+    return S.frentesRec.flatMap(f => {
+      const l = S.recados[f.id] || [], raizes = new Map();
+      l.forEach(m => { if (!m.resposta_a || !l.some(x => idRec(x) === m.resposta_a)) raizes.set(idRec(m), { fid: f.id, frente: f.nome, id: idRec(m), raiz: m, resp: [] }); });
+      l.forEach(m => { const c = m.resposta_a && raizes.get(m.resposta_a); if (c && c.raiz !== m) c.resp.push(m); });
+      return [...raizes.values()];
+    });
+  }
+  const msgs = c => [c.raiz, ...c.resp];
+  const naoLida = c => msgs(c).some(m => m.de === 'gerente' && !m.lido);
+  const comGerente = c => !c.raiz.resolvido && msgs(c).at(-1).de === 'usuario';
+  const chave = c => c.fid + '/' + c.id;
+  const PESO_I = ['alta', 'media', 'baixa'];
+  function ordemRec(a, b) {
+    const u = c => { const x = urgencia(c.raiz); return x === 'urgente' ? 0 : x === 'semana' ? 1 : 2; };
+    return u(a) - u(b) || PESO_I.indexOf(impRec(a.raiz)) - PESO_I.indexOf(impRec(b.raiz))
+      || (diasPrazo(a.raiz) ?? 9999) - (diasPrazo(b.raiz) ?? 9999) || String(b.raiz.em).localeCompare(String(a.raiz.em));
+  }
+  const ABAS_REC = { abertos: ['Em aberto', c => !c.raiz.resolvido], naolidos: ['Não lidos', naoLida],
+    gerente: ['Esperando o gerente', comGerente], resolvidos: ['Resolvidos', c => !!c.raiz.resolvido], todos: ['Todos', () => true] };
+  function filtradas() {
+    const R = S.rec, b = R.busca.toLowerCase();
+    return todasConversas().filter(c => (!R.frente || c.fid === R.frente) && (!R.imp || impRec(c.raiz) === R.imp) && (!R.urg || urgencia(c.raiz) === R.urg)
+      && (!R.tipo || (c.raiz.tipo || 'aviso') === R.tipo) && (!b || msgs(c).some(m => String(m.texto).toLowerCase().includes(b))));
+  }
+  const opcoes = (o, sel, vazio) => (vazio ? `<option value="">${vazio}</option>` : '') + Object.entries(o).map(([v, n]) => `<option value="${esc(v)}" ${sel === v ? 'selected' : ''}>${esc(n)}</option>`).join('');
+  function telaRecados() {
+    const R = S.rec, base = filtradas(), fr = Object.fromEntries(S.frentesRec.map(f => [f.id, f.nome])), n = R.rasc.novo || {};
+    return `<nav class="subabas">${Object.entries(ABAS_REC).map(([id, [nome, f]]) => { const q = base.filter(f).length;
+        return `<button type="button" class="subaba" data-rec-aba="${id}" aria-selected="${R.aba === id}">${nome}${q ? ` (${q})` : ''}</button>`; }).join('')}</nav>
+      <div class="barra filtros">
+        <select data-rec-f="frente" aria-label="Frente">${opcoes(fr, R.frente, 'Todas as frentes')}</select>
+        <select data-rec-f="urg" aria-label="Urgência">${opcoes(URG, R.urg, 'Qualquer urgência')}</select>
+        <select data-rec-f="imp" aria-label="Importância">${opcoes(IMP, R.imp, 'Qualquer importância')}</select>
+        <select data-rec-f="tipo" aria-label="Tipo">${opcoes(TIPO, R.tipo, 'Todos os tipos')}</select>
+        <input type="text" data-rec-f="busca" placeholder="Buscar nos recados" aria-label="Buscar nos recados" value="${esc(R.busca)}">
+        ${R.frente || R.urg || R.imp || R.tipo || R.busca ? '<button type="button" class="btn" data-rec-limpar>Limpar filtros</button>' : ''}
+        <span class="esp"></span>
+        <button type="button" class="btn" data-rec-lidos>Marcar estes como lidos</button>
+        <button type="button" class="btn primario" data-rec-novo>${R.novo ? 'Fechar' : 'Novo recado'}</button></div>
+      ${R.novo ? `<div class="card"><div class="card-h"><h3>Novo recado para o gerente</h3></div><div class="card-b" data-rasc="novo">
+        <div class="linha"><label>Frente <select data-r="frente">${opcoes(fr, n.frente || R.frente, 'Escolha')}</select></label>
+        <label>Importância <select data-r="importancia">${opcoes(IMP, n.importancia || 'media')}</select></label>
+        <label>Tipo <select data-r="tipo">${opcoes(TIPO, n.tipo || 'tarefa')}</select></label>
+        <label>Prazo (opcional) <input type="date" data-r="prazo" value="${esc(n.prazo || '')}"></label></div>
+        <textarea data-r="texto" maxlength="4000" rows="3" placeholder="O mensageiro leva na próxima passada">${esc(n.texto || '')}</textarea>
+        <div><button type="button" class="btn primario" data-rec-enviar>Enviar</button></div></div></div>` : ''}
+      ${listaRecados()}`;
+  }
+  function listaRecados() {
+    const f = ABAS_REC[S.rec.aba][1];
+    // o recado que está aberto na tela não some ao ser lido; só sai ao trocar de aba ou filtro
+    const l = filtradas().filter(c => f(c) || (S.rec.aba === 'naolidos' && S.rec.abertos.has(chave(c)))).sort(S.rec.aba === 'resolvidos'
+      ? (a, b) => String(b.raiz.resolvido_em || b.raiz.em).localeCompare(String(a.raiz.resolvido_em || a.raiz.em)) : ordemRec);
+    return l.length ? l.map(cartaoRecado).join('') : '<div class="vazio">Nenhum recado aqui.</div>';
+  }
+  function cartaoRecado(c) {
+    const m = c.raiz, k = chave(c), ab = S.rec.abertos.has(k), nl = naoLida(c), u = urgencia(m), i = impRec(m), r = S.rec.rasc[k] || {};
+    const estado = m.resolvido ? '<span class="chip aprovado">Resolvido</span>' : comGerente(c) ? `<span class="chip">${msgs(c).at(-1).lido ? 'Entregue ao gerente' : 'Aguardando o mensageiro'}</span>` : '';
+    return `<article class="card rec u-${u} ${nl ? 'naolido' : ''} ${m.resolvido ? 'feito' : ''}" data-rec="${esc(c.id)}" data-fid="${esc(c.fid)}">
+      <button type="button" class="rec-h" data-rec-abrir aria-expanded="${ab}">
+        <span class="rec-chips">${nl ? '<span class="ponto" role="img" aria-label="Não lido"></span>' : ''}<span class="chip">${esc(c.frente)}</span>
+        ${i !== 'media' ? `<span class="chip imp-${i}">${IMP[i]}</span>` : ''}${m.prazo && !m.resolvido && textoPrazo(m) ? `<span class="chip urg-${u}">${esc(textoPrazo(m))}</span>` : ''}
+        <span class="chip">${esc(TIPO[m.tipo] || TIPO.aviso)}</span>${estado}${c.resp.length ? `<span class="chip">${c.resp.length} resposta${c.resp.length > 1 ? 's' : ''}</span>` : ''}
+        <span class="fraco">${m.de === 'usuario' ? 'Você' : 'Gerente'} · ${esc(new Date(m.em).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }))}</span></span>
+        <span class="rec-txt ${ab ? '' : 'curto'}">${esc(m.texto)}</span></button>
+      ${ab ? `<div class="card-b">
+        ${c.resp.map(x => `<div class="${x.de === 'usuario' ? 'minha' : 'obs'}"><strong>${x.de === 'usuario' ? 'Você' : 'Gerente'}</strong> <span class="fraco">${esc(new Date(x.em).toLocaleString('pt-BR'))}</span><div class="rec-txt">${esc(x.texto)}</div></div>`).join('')}
+        <div data-rasc="${esc(k)}"><textarea data-r="texto" maxlength="4000" rows="2" placeholder="Responder ao gerente">${esc(r.texto || '')}</textarea></div>
+        <div class="linha"><button type="button" class="btn primario" data-rec-responder>Responder</button>
+          <button type="button" class="btn ok" data-rec-resolver>${m.resolvido ? 'Reabrir' : 'Marcar como resolvido'}</button>
+          ${msgs(c).some(x => x.de === 'gerente') ? '<button type="button" class="btn" data-rec-naolido>Marcar como não lido</button>' : ''}<span class="esp"></span>
+          <label>Importância <select data-rec-campo="importancia">${opcoes(IMP, i)}</select></label>
+          <label>Prazo <input type="date" data-rec-campo="prazo" value="${esc(RE_DATA.test(m.prazo || '') ? m.prazo : '')}"></label></div></div>` : ''}</article>`;
+  }
+  function mudarRec(fid, m, campos) {
+    Object.assign(m, campos); const p = S.mudouR[fid], k = idRec(m); p[k] = { ...p[k], ...campos }; marcarMudanca('r', null);
+  }
+  const lerConversa = (c, lido) => msgs(c).forEach(m => { if (m.de === 'gerente' && !!m.lido !== lido) mudarRec(c.fid, m, { lido }); });
+  async function gravarRecados(fid, mexer, msg) {
     const cam = 'frentes/' + fid + '/recados.json';
     for (let i = 0; i < 4; i++) {
       const { dado, sha } = await lerJsonSha(cam); const lista = Array.isArray(dado) ? dado : [];
-      lista.push({ de: 'usuario', por: login, texto: texto.slice(0, 4000), em: new Date().toISOString(), lido: false });
-      const r = await gh(repo('contents/' + cam), { method: 'PUT', body: JSON.stringify({ message: `Recado para o gerente (${login})`,
+      mexer(lista);
+      const r = await gh(repo('contents/' + cam), { method: 'PUT', body: JSON.stringify({ message: `${msg} (${login || 'usuário'})`,
         content: b64enc(JSON.stringify(lista, null, 1) + '\n'), ...(sha ? { sha } : {}) }) });
-      if (r.ok) { S.recados[fid] = lista; return true; }
+      if (r.ok) { lista.forEach(m => Object.assign(m, S.mudouR[fid][idRec(m)] || {})); S.recados[fid] = lista; return true; }
+      if (![409, 422].includes(r.status)) return false;
+    }
+    return false;
+  }
+  function enviarRecado(fid, campos) {
+    const m = { id: novoId(), de: 'usuario', por: login, em: new Date().toISOString(), lido: false, ...campos, texto: campos.texto.slice(0, 4000) };
+    return gravarRecados(fid, l => { if (!l.some(x => x.id === m.id)) l.push(m); }, 'Recado para o gerente');
+  }
+  async function cliqueRecado(t) {
+    const R = S.rec, ds = t.dataset;
+    if (ds.recFrente) { Object.assign(R, { aba: 'abertos', frente: ds.recFrente, imp: '', urg: '', tipo: '', busca: '', novo: !!ds.novo }); if (ds.novo) R.rasc.novo = { ...R.rasc.novo, frente: ds.recFrente }; S.aba = 'recados'; render(); return true; }
+    if (ds.recAba) { R.aba = ds.recAba; R.abertos.clear(); render(); return true; }
+    if ('recLimpar' in ds) { Object.assign(R, { frente: '', imp: '', urg: '', tipo: '', busca: '' }); render(); return true; }
+    if ('recNovo' in ds) { R.novo = !R.novo; render(); return true; }
+    if ('recLidos' in ds) { filtradas().filter(ABAS_REC[R.aba][1]).forEach(c => lerConversa(c, true)); render(); return true; }
+    if ('recEnviar' in ds) {
+      const n = R.rasc.novo || {}, fid = n.frente || R.frente, texto = (n.texto || '').trim();
+      if (!fid || !texto) { $('#salvo').textContent = fid ? 'Escreva o recado' : 'Escolha a frente'; return true; }
+      t.disabled = true; let ok = false;
+      try { ok = await enviarRecado(fid, { texto, importancia: n.importancia || 'media', tipo: n.tipo || 'tarefa', ...(RE_DATA.test(n.prazo || '') ? { prazo: n.prazo } : {}) }); } catch { /* aviso abaixo */ }
+      $('#salvo').textContent = ok ? 'Recado enviado' : 'Recado não foi enviado; o texto continua aqui';
+      if (ok) { delete R.rasc.novo; R.novo = false; } render(); return true;
+    }
+    const el = t.closest('[data-rec]'); if (!el) return false;
+    const c = todasConversas().find(x => x.fid === el.dataset.fid && x.id === el.dataset.rec); if (!c) return false;
+    const k = chave(c);
+    if ('recAbrir' in ds) { if (R.abertos.has(k)) R.abertos.delete(k); else { R.abertos.add(k); lerConversa(c, true); } render(); return true; }
+    if ('recNaolido' in ds) { lerConversa(c, false); R.abertos.delete(k); render(); return true; }
+    if ('recResolver' in ds) { const v = !c.raiz.resolvido; lerConversa(c, true);
+      mudarRec(c.fid, c.raiz, { resolvido: v, resolvido_por: login || 'usuario', resolvido_em: new Date().toISOString(), resolvido_entregue: false }); R.abertos.delete(k); render(); return true; }
+    if ('recResponder' in ds) {
+      const texto = ((R.rasc[k] || {}).texto || '').trim(); if (!texto) return true;
+      t.disabled = true; let ok = false;
+      try { ok = await enviarRecado(c.fid, { texto, resposta_a: c.id, importancia: impRec(c.raiz) }); } catch { /* aviso abaixo */ }
+      $('#salvo').textContent = ok ? 'Resposta enviada' : 'Resposta não foi enviada; o texto continua aqui';
+      if (ok) delete R.rasc[k]; render(); return true;
     }
     return false;
   }
@@ -375,12 +524,9 @@
   // ---------------- eventos ----------------
   document.addEventListener('click', async e => {
     const t = e.target.closest('button, [data-zoom]'); if (!t) return;
-    if (t.matches('.subaba')) { S.sub = t.dataset.sub; render(); return; }
+    if (t.dataset.sub) { S.sub = t.dataset.sub; render(); return; }
     if (t.matches('.aba')) { S.aba = t.dataset.aba; if (S.aba === 'historico') { S.histArq = []; } render(); return; }
-    if (t.dataset.recado) {
-      const txt = ($('#recado').value || '').trim(); if (!txt) return; t.disabled = true;
-      const ok = await enviarRecado(t.dataset.recado, txt); $('#salvo').textContent = ok ? 'Recado enviado' : 'Recado não foi enviado'; render(); return;
-    }
+    if (await cliqueRecado(t)) return;
     const fc = t.closest('[data-item]');
     if (fc && t.dataset.fst) {
       const fid = fc.dataset.frente, id = fc.dataset.item, d = { ...(S.decF[fid][id] || { nota: '' }) };
@@ -445,6 +591,8 @@
   });
   document.addEventListener('input', e => {
     const t = e.target;
+    if (t.dataset.r) { const k = t.closest('[data-rasc]').dataset.rasc; S.rec.rasc[k] = { ...S.rec.rasc[k], [t.dataset.r]: t.value }; return; }
+    if (t.dataset.recF === 'busca') { S.rec.busca = t.value; const pos = t.selectionStart; render(); const n = $('[data-rec-f=busca]'); n.focus(); n.setSelectionRange(pos, pos); return; }
     if (t.matches('[data-nota]')) {
       const pid = t.closest('[data-pid]').dataset.pid;
       const d = { status: null, imgs: {}, ...(S.dados.dec[pid] || {}) }; d.nota = t.value; d.por = login; d.em = new Date().toISOString();
@@ -462,10 +610,16 @@
     } else if (t.id === 'hist-busca') { S.busca = t.value; clearTimeout(t._t); t._t = setTimeout(carregarHistorico, 300); }
   });
   document.addEventListener('change', e => {
+    const tr = e.target;
+    if (tr.dataset.recF) { S.rec[tr.dataset.recF] = tr.value; S.rec.abertos.clear(); render(); return; }
+    if (tr.dataset.recCampo) {
+      const el = tr.closest('[data-rec]'), c = todasConversas().find(x => x.fid === el.dataset.fid && x.id === el.dataset.rec);
+      if (c) mudarRec(c.fid, c.raiz, { [tr.dataset.recCampo]: tr.value }); render(); return;
+    }
     if (e.target.id === 'filtro') { S.filtro = e.target.value; render(); }
     if (e.target.id === 'hist-arq') { S.histSel = e.target.value; carregarHistorico(); }
   });
-  window.addEventListener('beforeunload', e => { if (['dec', 'agr', 'ava'].some(k => S.mudou[k].size) || Object.values(S.mudouF).some(x => x.size)) { e.preventDefault(); } });
+  window.addEventListener('beforeunload', e => { if (['dec', 'agr', 'ava'].some(k => S.mudou[k].size) || Object.values(S.mudouF).some(x => x.size) || Object.values(S.mudouR).some(x => Object.keys(x).length)) { e.preventDefault(); } });
 
   $('#form-login').addEventListener('submit', e => { e.preventDefault(); entrar($('#token').value, $('#lembrar').checked); });
   const t = guardado();
